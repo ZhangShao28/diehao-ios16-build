@@ -24,6 +24,13 @@ What it changes (all idempotent):
    Appends an @supports fallback for the two custom properties defined
    with color-mix() (Safari 16.2+). Other color-mix declarations simply
    drop out on 16.1.2 and are cosmetic only.
+4. AccountWebViewController.swift
+   On iOS < 17, WKWebsiteDataStore.proxyConfigurations does not exist, and
+   upstream fails the whole web session when the account has a proxy
+   (proxy pool node or independent proxy): "web account proxies require
+   iOS 17". Replace that hard failure with a direct-connection fallback:
+   the web page opens without a per-account proxy (system VPN / WiFi
+   proxy still applies), while protocol traffic keeps using the pool.
 """
 import json
 import pathlib
@@ -37,6 +44,23 @@ NOTIFICATION_PERMISSIONS = [
     "notification:allow-request-permission",
     "notification:allow-notify",
 ]
+SWIFT_PROXY_FAILURE = """    } else {
+      if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        AccountSessionCoordinator.shared.emitSessionFailed(
+          spec: spec,
+          reason: AccountSessionLanguage.text("网页账号代理需要 iOS 17 或更新版本", "Web account proxies require iOS 17 or later")
+        )
+        dismissSafely()
+        return
+      }
+      dataStore = WKWebsiteDataStore.nonPersistent()
+    }"""
+SWIFT_PROXY_FALLBACK = """    } else {
+      // iOS 16.1.2 patch: proxyConfigurations is iOS 17+, so the web page
+      // cannot take the per-account proxy. Open it direct instead of
+      // failing the session; protocol traffic still uses the proxy pool.
+      dataStore = WKWebsiteDataStore.nonPersistent()
+    }"""
 CSS_FALLBACK = """
 /* iOS 16.1.2 fallback: color-mix() needs Safari 16.2+ */
 @supports not (background: color-mix(in srgb, red 50%, blue)) {
@@ -55,7 +79,16 @@ def main() -> int:
     proxy_geo = root / "src" / "proxy_geo.ts"
     capabilities = root / "src-tauri" / "capabilities" / "manager.json"
     styles = root / "src" / "styles.css"
-    for path in (proxy_geo, capabilities, styles):
+    webview_swift = (
+        root
+        / "src-tauri"
+        / "plugins"
+        / "account-session"
+        / "ios"
+        / "Sources"
+        / "AccountWebViewController.swift"
+    )
+    for path in (proxy_geo, capabilities, styles, webview_swift):
         if not path.is_file():
             print(f"missing expected file: {path}", file=sys.stderr)
             return 1
@@ -105,6 +138,26 @@ def main() -> int:
     if not has_fallback and not check_only:
         styles.write_text(css.rstrip("\n") + "\n" + CSS_FALLBACK, encoding="utf-8")
         print("styles.css: fallback appended")
+
+    # 4. iOS < 17 web session proxy hard failure -> direct fallback
+    swift = webview_swift.read_text(encoding="utf-8")
+    if SWIFT_PROXY_FALLBACK in swift:
+        print("AccountWebViewController.swift: iOS 16 proxy fallback present")
+    elif SWIFT_PROXY_FAILURE in swift:
+        print("AccountWebViewController.swift: iOS 17 proxy failure block found")
+        if not check_only:
+            webview_swift.write_text(
+                swift.replace(SWIFT_PROXY_FAILURE, SWIFT_PROXY_FALLBACK),
+                encoding="utf-8",
+            )
+            print("AccountWebViewController.swift: replaced with direct fallback")
+    else:
+        print(
+            "AccountWebViewController.swift: neither failure block nor "
+            "fallback found; upstream changed, patch needs review",
+            file=sys.stderr,
+        )
+        return 1
 
     print("check only, nothing written" if check_only else "patch applied")
     return 0
