@@ -1,0 +1,98 @@
+# Build repo workflow: clones upstream, applies the iOS 16.1.2 patch,
+# builds the unsigned IPA on a macOS runner, publishes it as a release asset.
+name: iOS 16 TrollStore IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - apply_patch.py
+      - .github/workflows/ios16-trollstore.yml
+
+permissions:
+  contents: write
+
+jobs:
+  ios:
+    name: iOS unsigned IPA (16.1.2 adapted)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Clone upstream source
+        run: git clone --depth 1 https://github.com/ldjx7/multi-agent-account-manager.git upstream
+
+      - name: Apply iOS 16.1.2 patch
+        run: python3 apply_patch.py upstream
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: upstream/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: upstream/src-tauri/mobile-sing-box/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install iOS CLI dependencies
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
+          xcodegen --version
+
+      - name: Install frontend dependencies
+        working-directory: upstream
+        run: npm ci
+
+      - name: Build unsigned iOS IPA
+        working-directory: upstream
+        run: bash scripts/build-ios-ipa.sh
+
+      - name: Verify the bundle has no regex lookbehind left
+        working-directory: upstream
+        run: |
+          if grep -R -F '(?<' dist/assets/*.js; then
+            echo "lookbehind still present in built bundle" >&2
+            exit 1
+          fi
+          echo "bundle clean"
+
+      - name: Verify MinimumOSVersion inside the IPA
+        run: |
+          tmp="$(mktemp -d)"
+          unzip -q upstream/src-tauri/target/ios/account-manager-ios-unsigned.ipa -d "$tmp"
+          app="$(find "$tmp/Payload" -maxdepth 1 -name '*.app' -print -quit)"
+          echo "app: $app"
+          plutil -p "$app/Info.plist" | grep -E "MinimumOSVersion|CFBundleIdentifier|CFBundleShortVersionString"
+          plutil -extract MinimumOSVersion raw "$app/Info.plist" | grep -qx "16.0"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: account-manager-ios16-unsigned-ipa
+          path: upstream/src-tauri/target/ios/account-manager-ios-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="ios16-${{ github.run_number }}-${{ github.run_attempt }}"
+          cp upstream/src-tauri/target/ios/account-manager-ios-unsigned.ipa \
+             "account-manager-ios16.1.2-trollstore-unsigned.ipa"
+          gh release create "$tag" \
+            "account-manager-ios16.1.2-trollstore-unsigned.ipa" \
+            --title "叠号 iOS 16.1.2 巨魔版 (run ${{ github.run_number }})" \
+            --notes "Unsigned IPA adapted for iOS 16.1.2 / TrollStore. Community edition build from upstream ldjx7/multi-agent-account-manager with regex lookbehind patch."
